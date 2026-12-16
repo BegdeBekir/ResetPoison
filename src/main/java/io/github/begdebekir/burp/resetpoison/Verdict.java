@@ -12,8 +12,6 @@ public enum Verdict {
     REFLECTED_ONLY("REFLECTED-ONLY"),
     /** Success response, no reflection, no interaction within the poll window. */
     NO_EFFECT("NO EFFECT"),
-    /** Like NO_EFFECT, but without Collaborator (Burp Community) the email side could not be observed. */
-    NOT_PROVEN("NO EFFECT (unproven: no Collaborator)"),
     /** The variant got a non-success response (no email is expected). */
     REJECTED("REJECTED"),
     /** The control replay did not reproduce the captured success response. */
@@ -40,15 +38,14 @@ public enum Verdict {
      * Verdict for one sent variant.
      *
      * @param interaction a Collaborator interaction was received for the variant's own host
-     * @param oob         Collaborator was available for this run
      * @param status      the variant's response status (-1 = no response)
      * @param reflected   the variant's host appears in the response
      */
-    public static Verdict decide(boolean interaction, boolean oob, int status, boolean reflected) {
+    public static Verdict decide(boolean interaction, int status, boolean reflected) {
         if (interaction) return CONFIRMED;
         if (!success(status)) return REJECTED;
         if (reflected) return REFLECTED_ONLY;
-        return oob ? NO_EFFECT : NOT_PROVEN;
+        return NO_EFFECT;
     }
 
     /**

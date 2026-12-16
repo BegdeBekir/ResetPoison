@@ -19,6 +19,8 @@ import io.github.begdebekir.burp.common.Ui;
 import io.github.begdebekir.burp.common.Workers;
 
 import javax.swing.*;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import java.awt.*;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -28,25 +30,42 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * ResetPoison — proof-based password-reset link poisoning.
+ * ResetPoison: proof-based password-reset link poisoning.
  *
  * <p>For a captured reset (invite / magic-link / verification) request that sends an email to the tester's own test
  * account, ResetPoison first replays it unchanged (the control), then sends one variant per client-controlled host
  * input (Host, forwarded-host headers, absolute-URI request line), each carrying its own Burp Collaborator host. The
  * link in the delivered email points at whatever host the application used; when the mailbox client (or a link
  * scanner) fetches or resolves it, Collaborator records an interaction for that variant's unique id. That
- * interaction — not a reflected header — is the proof.</p>
+ * interaction, not a reflected header, is the proof. ResetPoison does not scan arbitrary requests for Host-header
+ * reflection; that is left to Burp Scanner and generic host-header extensions.</p>
+ *
+ * <p><b>Why this is a manual tool and not an active scan check.</b> Every request ResetPoison sends triggers a real
+ * email to the account named in the captured request, so it may only run when the tester has confirmed, for that
+ * run, that the account is their own test account; a scan check would fire on any reset-looking request Burp audits
+ * (crawled forms, other users' identifiers in Proxy history) without that confirmation. The proof also depends on the
+ * email being delivered and its link being opened or prefetched, which takes from seconds to minutes (default poll
+ * window 60 s plus a 5 s delay between variants, about two minutes per request), so the check would not finish in the
+ * bounded time a scanner task needs. Finally, the scanner already covers generic Host-header injection; what is
+ * specific to ResetPoison (one Collaborator host per input, sent one at a time after a control replay, with a delay
+ * and a per-run email cap) only makes sense as an explicit, queued, user-started action. Confirmed findings are
+ * therefore added to the site map directly, and a failure to add them is logged.</p>
  */
 public class ResetPoisonExtension implements BurpExtension {
-    static final String NAME = "ResetPoison";
+    /** Shown in Burp's Extensions list and the BApp Store; the tab keeps the short name. */
+    static final String NAME = "ResetPoison \u2013 Password Reset Poisoning Tester";
+    static final String TAB = "ResetPoison";
     static final String ISSUE_NAME = "Password reset link poisoning (ResetPoison)";
+    static final String MENU = "ResetPoison: test this reset request";
+    static final String COLLAB_HELP = "ResetPoison needs Burp Suite Professional with Burp Collaborator enabled "
+            + "(Settings > Project > Collaborator), then reload the extension.";
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss");
-    private static final long POLL_INTERVAL_MS = 2000;
+    private static final Color ERROR = new Color(0xC0, 0x30, 0x30);
 
     private MontoyaApi api;
     /** One run at a time: every variant sends a real email, so runs are queued, never parallel. */
     private ExecutorService pool;
-    private ResultsTable table;
+    private volatile ResultsTable table;
     private final AtomicInteger counter = new AtomicInteger();
     private final AtomicInteger runs = new AtomicInteger();
     private final AtomicInteger requestsSent = new AtomicInteger();
@@ -55,7 +74,9 @@ public class ResetPoisonExtension implements BurpExtension {
     private final AtomicInteger generation = new AtomicInteger();
 
     private volatile CollaboratorClient collab;
-    private volatile boolean collabTried;
+    /** The extension's single Collaborator poller (null when Collaborator is unavailable). */
+    private volatile Poller poller;
+    private volatile String collabProblem;
 
     private JTextArea inputs;
     private JSpinner delaySec;
@@ -66,9 +87,11 @@ public class ResetPoisonExtension implements BurpExtension {
     private JCheckBox reportIssues;
     private JLabel stats;
     private JLabel status;
+    private JLabel inputsProblem;
+    private JLabel collabBanner;
 
     /** Settings captured on the EDT when a run is requested, so workers never read Swing components. */
-    record Settings(List<Variant> variants, int cap, int delaySec, int pollSec,
+    record Settings(List<Variant> variants, List<String> invalid, int cap, int delaySec, int pollSec,
                     boolean ownAccount, boolean scopeOnly, boolean reportIssues) {}
 
     @Override
@@ -76,20 +99,23 @@ public class ResetPoisonExtension implements BurpExtension {
         this.api = api;
         api.extension().setName(NAME);
         pool = Workers.pool(api, "resetpoison", 1);
-        collaborator(); // created once, off the EDT
+        initCollaborator(); // once, off the EDT
         SwingUtilities.invokeLater(() -> {
             JComponent ui = buildUi();
             Ui.themed(api, ui);
-            api.userInterface().registerSuiteTab(NAME, ui);
+            api.userInterface().registerSuiteTab(TAB, ui);
         });
         api.userInterface().registerContextMenuItemsProvider(new Menu());
         api.extension().registerUnloadingHandler(() -> {
             generation.incrementAndGet();
             if (pool != null) pool.shutdownNow();
-            if (table != null) table.saveNow();
+            Poller p = poller;
+            if (p != null) p.shutdown();
+            ResultsTable t = table;
+            if (t != null) t.saveNow();
         });
         api.logging().logToOutput(NAME + " loaded. Capture a password-reset request for a test account you own, then "
-                + "right-click it and choose \"ResetPoison: test this reset request\". Proof needs Burp Collaborator (Professional).");
+                + "right-click it and choose \"" + MENU + "\". Proof needs Burp Collaborator (Professional).");
     }
 
     // ------------------------------------------------------------------ UI
@@ -105,8 +131,16 @@ public class ResetPoisonExtension implements BurpExtension {
                 + "ResetPoison never changes that identifier.");
         scopeOnly = new JCheckBox("Only test in-scope requests", Ui.prefBool(api, "rp.scope", true));
         reportIssues = new JCheckBox("Report CONFIRMED inputs as Burp issues", Ui.prefBool(api, "rp.issues", true));
-        stats = new JLabel("Runs: 0 | Requests sent: 0 | Confirmed: 0");
+        stats = new JLabel(statsText());
         status = Ui.plainLabel("Idle");
+        inputsProblem = Ui.plainLabel(" ");
+        inputsProblem.setForeground(ERROR);
+        inputs.getDocument().addDocumentListener(new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { showProblems(); }
+            @Override public void removeUpdate(DocumentEvent e) { showProblems(); }
+            @Override public void changedUpdate(DocumentEvent e) { showProblems(); }
+        });
+        showProblems();
 
         JButton save = Ui.button("Save settings", e -> saveSettings());
         JButton stop = Ui.button("Stop", e -> {
@@ -119,7 +153,7 @@ public class ResetPoisonExtension implements BurpExtension {
                 + "Use only a test account you own; the account identifier is replayed exactly as captured.</html>");
 
         JPanel left = Ui.stack(Ui.titled("Host inputs to test (one per line: header name, Host, absolute-uri, absolute-uri+host)",
-                Ui.scroll(inputs)), Ui.row(defaults));
+                Ui.scroll(inputs)), Ui.row(defaults), Ui.row(inputsProblem));
         JPanel right = Ui.stack(
                 warn,
                 Ui.row(ownAccount),
@@ -133,30 +167,47 @@ public class ResetPoisonExtension implements BurpExtension {
         config.add(left);
         config.add(right);
 
-        table = new ResultsTable(api,
+        ResultsTable t = new ResultsTable(api,
                 new String[]{"#", "Method", "URL", "Input", "Response", "Collaborator", "Verdict"},
                 new Class<?>[]{Integer.class, String.class, String.class, String.class, String.class, String.class, String.class});
-        table.persistIn("table");
-        table.setReportTitle("ResetPoison — password reset link poisoning");
-        table.setColumnWidths(45, 60, 380, 170, 90, 170, 260);
+        t.persistIn("table");
+        t.setReportTitle(NAME);
+        t.setColumnWidths(45, 60, 380, 170, 90, 170, 260);
+        table = t;
 
-        boolean oob = collab != null;
+        String problem = collabProblem;
+        collabBanner = new JLabel("<html><b>Burp Collaborator is unavailable" + (problem == null ? "" : " (" + Text.html(problem) + ")")
+                + ".</b> Testing is disabled: " + Text.html(COLLAB_HELP) + "</html>");
+        collabBanner.setForeground(ERROR);
+        collabBanner.setBorder(BorderFactory.createEmptyBorder(4, 10, 4, 10));
+        collabBanner.setVisible(collab == null);
+
         JPanel top = new JPanel(new BorderLayout());
-        top.add(Ui.header("ResetPoison — password reset link poisoning, proven with Burp Collaborator",
-                "Sends the reset request once per host input, each with its own Collaborator host. <b>CONFIRMED</b> = the "
-                        + "emailed link pointed at that host and was fetched/resolved; <b>REFLECTED-ONLY</b> = the host only "
-                        + "appears in the HTTP response."
-                        + (oob ? "" : " <b>Collaborator is not available (Burp Community?): only REFLECTED-ONLY detection runs.</b>")),
-                BorderLayout.NORTH);
+        top.add(Ui.stack(Ui.header(NAME,
+                "Drives a captured password-reset (invite, magic-link, verification) request for <b>your own test account</b> "
+                        + "and proves, with a Burp Collaborator interaction, that the <b>emailed link</b> was built from an "
+                        + "injected host: a control replay first, then one host input at a time, each with its own Collaborator "
+                        + "host. <b>CONFIRMED</b> = Collaborator saw that input's host, so the link pointed at it; "
+                        + "<b>REFLECTED-ONLY</b> = the host was only echoed in the HTTP response (not a finding). "
+                        + "It does not scan arbitrary requests for Host-header reflection."),
+                collabBanner), BorderLayout.NORTH);
         top.add(config, BorderLayout.CENTER);
 
         JPanel root = new JPanel(new BorderLayout());
         root.add(top, BorderLayout.NORTH);
-        root.add(table, BorderLayout.CENTER);
+        root.add(t, BorderLayout.CENTER);
         return root;
     }
 
+    /** EDT: refreshes the inline error next to the inputs list. */
+    private void showProblems() {
+        String p = Variant.validate(inputs.getText());
+        inputsProblem.setText(p == null ? " " : p);
+    }
+
+    /** EDT: validates and saves the settings. */
     private void saveSettings() {
+        showProblems();
         Ui.savePref(api, "rp.inputs", inputs.getText());
         Ui.savePref(api, "rp.delay", String.valueOf(delaySec.getValue()));
         Ui.savePref(api, "rp.poll", String.valueOf(pollSec.getValue()));
@@ -168,61 +219,56 @@ public class ResetPoisonExtension implements BurpExtension {
     /** Must be called on the EDT. */
     private Settings snapshot() {
         saveSettings();
-        return new Settings(Variant.parse(inputs.getText()), (Integer) cap.getValue(), (Integer) delaySec.getValue(),
-                (Integer) pollSec.getValue(), ownAccount.isSelected(), scopeOnly.isSelected(), reportIssues.isSelected());
+        String text = inputs.getText();
+        return new Settings(Variant.parse(text), Variant.invalidLines(text), (Integer) cap.getValue(),
+                (Integer) delaySec.getValue(), (Integer) pollSec.getValue(), ownAccount.isSelected(),
+                scopeOnly.isSelected(), reportIssues.isSelected());
     }
 
     static int clamp(String s, int def, int lo, int hi) {
-        int v;
-        try {
-            v = Integer.parseInt(s.trim());
-        } catch (RuntimeException e) {
-            v = def;
+        int v = def;
+        if (s != null) {
+            try {
+                v = Integer.parseInt(s.trim());
+            } catch (NumberFormatException e) {
+                v = def; // a stored preference that is not a number falls back to the default
+            }
         }
         return Math.max(lo, Math.min(hi, v));
     }
 
     // ------------------------------------------------------------------ Collaborator
 
-    private CollaboratorClient collaborator() {
-        if (!collabTried) {
-            collabTried = true;
-            try {
-                collab = api.collaborator().createClient();
-            } catch (Throwable t) {
-                collab = null;
-                log("Burp Collaborator is not available (" + t.getMessage() + "): only REFLECTED-ONLY detection runs.");
-            }
-        }
-        return collab;
-    }
-
-    /** A fresh host for one variant: a Collaborator payload, or a unique non-resolvable host without Collaborator. */
-    private String[] newHost(CollaboratorClient c) {
-        if (c != null) {
-            CollaboratorPayload p = c.generatePayload();
-            return new String[]{p.id().toString(), p.toString()};
-        }
-        String id = "rp" + Text.rand(14);
-        return new String[]{id, id + ".resetpoison.invalid"};
-    }
-
-    /** Pulls new interactions into {@code hits}. Runs on the worker only. */
-    private void poll(CollaboratorClient c, Hits hits) {
-        if (c == null) return;
+    /** Creates the Collaborator client and the shared poller once; without Collaborator testing is disabled. */
+    private void initCollaborator() {
         try {
-            for (Interaction i : c.getAllInteractions()) {
-                String time;
-                try {
-                    time = i.timeStamp() == null ? "" : TIME.format(i.timeStamp());
-                } catch (RuntimeException e) {
-                    time = "";
-                }
-                hits.add(i.id().toString(), String.valueOf(i.type()), time);
-            }
+            CollaboratorClient c = api.collaborator().createClient();
+            if (c == null) throw new IllegalStateException("no Collaborator client returned");
+            collab = c;
+            poller = new Poller(() -> fetch(c), Poller.INTERVAL_MS, t -> {
+                api.logging().logToError(TAB + ": Collaborator poll failed: " + t, t);
+                updateStats();
+            });
         } catch (Throwable t) {
-            api.logging().logToError(NAME + ": Collaborator poll failed: " + t, t);
+            collab = null;
+            poller = null;
+            collabProblem = String.valueOf(t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
+            api.logging().logToError(TAB + ": Burp Collaborator is unavailable (" + collabProblem + "); testing is disabled. "
+                    + COLLAB_HELP);
         }
+    }
+
+    private static List<String[]> fetch(CollaboratorClient c) {
+        List<String[]> out = new ArrayList<>();
+        for (Interaction i : c.getAllInteractions()) {
+            String time = i.timeStamp() == null ? "" : TIME.format(i.timeStamp());
+            out.add(new String[]{i.id().toString(), String.valueOf(i.type()), time});
+        }
+        return out;
+    }
+
+    boolean collaboratorAvailable() {
+        return collab != null && poller != null && !poller.isShutdown();
     }
 
     // ------------------------------------------------------------------ engine
@@ -233,14 +279,13 @@ public class ResetPoisonExtension implements BurpExtension {
         return gen != generation.get() || Thread.currentThread().isInterrupted();
     }
 
-    /** Sleeps up to {@code ms} while polling; returns false when the run was stopped. */
-    private boolean waitPolling(long ms, int gen, CollaboratorClient c, Hits hits) {
+    /** Sleeps up to {@code ms}; returns false when the run was stopped. The shared poller collects interactions. */
+    private boolean pause(long ms, int gen) {
         long end = System.currentTimeMillis() + ms;
         while (System.currentTimeMillis() < end) {
             if (stopped(gen)) return false;
-            Workers.sleep(Math.min(250, Math.max(1, end - System.currentTimeMillis())));
+            Workers.sleep(Math.min(200, Math.max(1, end - System.currentTimeMillis())));
         }
-        poll(c, hits);
         return !stopped(gen);
     }
 
@@ -259,6 +304,14 @@ public class ResetPoisonExtension implements BurpExtension {
             if (stopped(gen)) return;
             runs.incrementAndGet();
             updateStats();
+            CollaboratorClient c = collab;
+            Poller p = poller;
+            if (c == null || p == null || p.isShutdown()) {
+                log("not run: Burp Collaborator is unavailable. " + COLLAB_HELP);
+                row(req, "(run)", base, null, Verdict.UNVERIFIABLE,
+                        Verdict.UNVERIFIABLE.label + " · not run: Burp Collaborator unavailable", null);
+                return;
+            }
             if (!s.ownAccount()) {
                 log("not run: tick \"The account in the reset request is my own test account\" first.");
                 row(req, "(run)", base, null, Verdict.UNVERIFIABLE,
@@ -270,8 +323,14 @@ public class ResetPoisonExtension implements BurpExtension {
                 row(req, "(run)", base, null, Verdict.UNVERIFIABLE, Verdict.UNVERIFIABLE.label + " · out of scope", null);
                 return;
             }
+            for (String bad : s.invalid()) {
+                log("input skipped while testing " + req.url() + ": \"" + bad + "\" is not a header name or token.");
+                row(req, bad, null, null, Verdict.NOT_SENT, Verdict.NOT_SENT.label + " · invalid input setting, skipped", null);
+            }
             if (s.variants().isEmpty()) {
                 log("not run: no valid host inputs configured.");
+                row(req, "(run)", base, null, Verdict.UNVERIFIABLE,
+                        Verdict.UNVERIFIABLE.label + " · not run: no valid host input configured", null);
                 return;
             }
             if (!Verdict.resetLike(req.path()))
@@ -290,50 +349,61 @@ public class ResetPoisonExtension implements BurpExtension {
             }
             row(req, "(control)", ctrl, msgs(base, ctrl, null, null), null, "CONTROL OK", null);
 
-            // 2. Variants, one at a time, each with its own host; delay between requests; hard cap.
-            CollaboratorClient c = collaborator();
-            boolean oob = c != null;
-            Hits hits = new Hits();
+            Hits hits = p.hits();
             List<Sent> sent = new ArrayList<>();
             List<Variant> notSent = new ArrayList<>();
-            for (Variant v : s.variants()) {
-                if (sent.size() >= s.cap() || stopped(gen)) { notSent.add(v); continue; }
-                status("Waiting " + s.delaySec() + " s before " + v.label());
-                if (s.delaySec() > 0 && !waitPolling(s.delaySec() * 1000L, gen, c, hits)) { notSent.add(v); continue; }
-                String[] h = newHost(c);
-                status("Sending " + v.label() + " → " + h[1]);
-                HttpRequestResponse rr = sendOnce(apply(req, v, h[1]));
-                sent.add(new Sent(v, h[0], h[1], rr));
-                poll(c, hits);
-            }
-
-            // 3. Poll window after the last variant (ends early once every variant has an interaction).
-            if (oob && !sent.isEmpty()) {
-                long end = System.currentTimeMillis() + s.pollSec() * 1000L;
-                List<String> ids = new ArrayList<>();
-                for (Sent x : sent) ids.add(x.id());
-                while (System.currentTimeMillis() < end && !hits.all(ids) && !stopped(gen)) {
-                    long left = Math.max(0, end - System.currentTimeMillis());
-                    status("Polling Collaborator for " + sent.size() + " variant(s), " + (left / 1000) + " s left");
-                    waitPolling(Math.min(POLL_INTERVAL_MS, left), gen, c, hits);
+            List<String> ids = new ArrayList<>();
+            p.acquire();
+            try {
+                // 2. Variants, one at a time, each with its own host; delay between requests; hard cap.
+                long lastSend = 0;
+                for (Variant v : s.variants()) {
+                    if (sent.size() >= s.cap() || stopped(gen)) { notSent.add(v); continue; }
+                    status("Waiting " + s.delaySec() + " s before " + v.label());
+                    if (s.delaySec() > 0 && !pause(s.delaySec() * 1000L, gen)) { notSent.add(v); continue; }
+                    CollaboratorPayload payload = c.generatePayload();
+                    String id = payload.id().toString();
+                    String host = payload.toString();
+                    if (!hits.expect(id)) {
+                        api.logging().logToError(TAB + ": too many pending Collaborator ids; " + v.label() + " not sent for " + req.url());
+                        notSent.add(v);
+                        continue;
+                    }
+                    ids.add(id);
+                    status("Sending " + v.label() + " → " + host);
+                    HttpRequestResponse rr = sendOnce(apply(req, v, host));
+                    lastSend = System.currentTimeMillis();
+                    sent.add(new Sent(v, id, host, rr));
                 }
-                poll(c, hits);
+
+                // 3. Poll window after the last variant (ends early once every variant has an interaction), then make
+                //    sure the shared poller completed at least one poll that started after the last variant was sent.
+                if (!sent.isEmpty()) {
+                    long end = System.currentTimeMillis() + s.pollSec() * 1000L;
+                    while (System.currentTimeMillis() < end && !hits.all(ids) && !stopped(gen)) {
+                        long left = Math.max(0, end - System.currentTimeMillis());
+                        status("Waiting for Collaborator interactions for " + sent.size() + " variant(s), " + (left / 1000) + " s left");
+                        pause(Math.min(500, left), gen);
+                    }
+                    long guard = System.currentTimeMillis() + 2 * p.intervalMs() + 1000;
+                    while (!hits.all(ids) && p.lastCompletedPollStart() <= lastSend
+                            && System.currentTimeMillis() < guard && !stopped(gen)) {
+                        status("Waiting for the next Collaborator poll");
+                        pause(100, gen);
+                    }
+                }
+            } catch (RuntimeException | Error e) {
+                hits.forget(ids); // the failure itself is logged by the outer catch
+                throw e;
+            } finally {
+                p.release();
             }
 
             // 4. Verdicts.
-            for (Sent x : sent) {
-                boolean interaction = hits.has(x.id());
-                String raw = Net.ok(x.rr()) ? x.rr().response().toString() : "";
-                boolean refl = Verdict.reflected(raw, x.host());
-                Verdict v = Verdict.decide(interaction, oob, Net.status(x.rr()), refl);
-                HttpRequestResponse marked = x.rr() == null ? null : Issues.mark(x.rr(), x.host(), x.host());
-                String cell = v.label + (v == Verdict.CONFIRMED ? " · link host taken from " + x.variant().label() : "");
-                row(req, x.variant().label(), x.rr(), msgs(base, ctrl, x.variant().label(), marked), v, cell,
-                        oob ? hits.summary(x.id()) : "n/a (no Collaborator)");
-                if (v.isFinding()) {
-                    findings.incrementAndGet();
-                    if (s.reportIssues()) report(req, x, hits.summary(x.id()), ctrl, marked);
-                }
+            try {
+                verdicts(req, base, ctrl, s, sent, hits);
+            } finally {
+                hits.forget(ids);
             }
             for (Variant v : notSent) {
                 row(req, v.label(), null, msgs(base, ctrl, null, null), Verdict.NOT_SENT,
@@ -343,8 +413,27 @@ public class ResetPoisonExtension implements BurpExtension {
             status("Idle");
         } catch (Throwable t) {
             log("error testing " + req.url() + ": " + t);
-            api.logging().logToError(NAME + ": " + t, t);
+            api.logging().logToError(TAB + ": error testing " + req.method() + " " + req.url() + ": " + t, t);
             status("Idle");
+        }
+    }
+
+    /** Verdict, row and issue for every sent variant. */
+    private void verdicts(HttpRequest req, HttpRequestResponse base, HttpRequestResponse ctrl, Settings s,
+                          List<Sent> sent, Hits hits) {
+        for (Sent x : sent) {
+            boolean interaction = hits.has(x.id());
+            String summary = hits.summary(x.id());
+            String raw = Net.ok(x.rr()) ? x.rr().response().toString() : "";
+            boolean refl = Verdict.reflected(raw, x.host());
+            Verdict v = Verdict.decide(interaction, Net.status(x.rr()), refl);
+            HttpRequestResponse marked = x.rr() == null ? null : Issues.mark(x.rr(), x.host(), x.host());
+            String cell = v.label + (v == Verdict.CONFIRMED ? " · link host taken from " + x.variant().label() : "");
+            row(req, x.variant().label(), x.rr(), msgs(base, ctrl, x.variant().label(), marked), v, cell, summary);
+            if (v.isFinding()) {
+                findings.incrementAndGet();
+                if (s.reportIssues()) report(req, x, summary, ctrl, marked);
+            }
         }
     }
 
@@ -377,12 +466,17 @@ public class ResetPoisonExtension implements BurpExtension {
 
     private void row(HttpRequest req, String input, HttpRequestResponse rr, LinkedHashMap<String, HttpRequestResponse> m,
                      Verdict v, String verdictCell, String collabCell) {
+        ResultsTable t = table;
+        if (t == null) {
+            log("result not shown (the tab is still being built): " + req.url() + " " + input + " " + verdictCell);
+            return;
+        }
         Color color = v == Verdict.CONFIRMED ? ResultsTable.RED
                 : v == Verdict.REFLECTED_ONLY ? ResultsTable.YELLOW
                 : v == Verdict.UNVERIFIABLE ? ResultsTable.ORANGE : null;
         LinkedHashMap<String, HttpRequestResponse> messages = m != null ? m : new LinkedHashMap<>();
         if (m == null && rr != null) messages.put("Request", rr);
-        table.add(new Object[]{
+        t.add(new Object[]{
                 counter.incrementAndGet(), req.method(), req.url(), input,
                 Net.ok(rr) ? Net.status(rr) + " / " + Net.length(rr) : "—",
                 collabCell == null ? "—" : collabCell,
@@ -414,12 +508,20 @@ public class ResetPoisonExtension implements BurpExtension {
                     marked != null ? marked : ctrl, AuditIssueSeverity.HIGH, AuditIssueConfidence.FIRM,
                     ctrl, marked));
         } catch (Exception e) {
-            // Community edition: issues are unavailable; the table still shows the result.
+            api.logging().logToError(TAB + ": could not add the issue for " + x.variant().label() + " on " + req.method() + " "
+                    + req.url() + " to the site map (Burp issues need Burp Suite Professional; the result is still in the "
+                    + TAB + " table): " + e, e);
         }
     }
 
+    private String statsText() {
+        Poller p = poller;
+        return "Runs: " + runs.get() + " | Requests sent: " + requestsSent.get() + " | Confirmed: " + findings.get()
+                + " | Collaborator poll failures: " + (p == null ? 0 : p.failures());
+    }
+
     private void updateStats() {
-        String t = "Runs: " + runs.get() + " | Requests sent: " + requestsSent.get() + " | Confirmed: " + findings.get();
+        String t = statsText();
         Ui.later(() -> { if (stats != null) stats.setText(t); });
     }
 
@@ -428,7 +530,7 @@ public class ResetPoisonExtension implements BurpExtension {
     }
 
     private void log(String s) {
-        api.logging().logToOutput(NAME + ": " + s);
+        api.logging().logToOutput(TAB + ": " + s);
     }
 
     private final class Menu implements ContextMenuItemsProvider {
@@ -439,8 +541,16 @@ public class ResetPoisonExtension implements BurpExtension {
             List<HttpRequestResponse> reqs = new ArrayList<>();
             for (HttpRequestResponse rr : sel) if (rr != null && rr.request() != null) reqs.add(rr);
             if (reqs.isEmpty()) return List.of();
-            JMenuItem item = new JMenuItem("ResetPoison: test this reset request" + (reqs.size() > 1 ? " (" + reqs.size() + ")" : ""));
+            boolean available = collaboratorAvailable();
+            JMenuItem item = new JMenuItem(MENU + (reqs.size() > 1 ? " (" + reqs.size() + ")" : "")
+                    + (available ? "" : " (needs Burp Collaborator)"));
+            item.setEnabled(available);
+            if (!available) item.setToolTipText(COLLAB_HELP);
             item.addActionListener(e -> {
+                if (!collaboratorAvailable()) {
+                    log("not run: Burp Collaborator is unavailable. " + COLLAB_HELP);
+                    return;
+                }
                 Settings s = snapshot();
                 int gen = generation.get();
                 for (HttpRequestResponse rr : reqs) Workers.run(api, pool, () -> test(rr, s, gen));

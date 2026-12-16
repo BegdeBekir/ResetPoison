@@ -93,6 +93,31 @@ public record Variant(Kind kind, String header) {
         return out;
     }
 
+    /** Lines of the "inputs to test" setting that are neither a special token nor a valid header name. */
+    public static List<String> invalidLines(String text) {
+        List<String> out = new ArrayList<>();
+        if (text == null) return out;
+        for (String raw : text.split("\\r?\\n")) {
+            String t = raw.trim();
+            if (t.isEmpty() || t.startsWith("#")) continue;
+            if (t.endsWith(":")) t = t.substring(0, t.length() - 1).trim();
+            String key = t.toLowerCase(Locale.ROOT);
+            if (key.equals("host") || key.equals(TOKEN_ABSOLUTE) || key.equals(TOKEN_ABSOLUTE_HOST)) continue;
+            if (!HEADER_NAME.matcher(t).matches()) out.add(raw.trim());
+        }
+        return out;
+    }
+
+    /** The inline error for the "inputs to test" setting, or null when it is valid. */
+    public static String validate(String text) {
+        List<String> bad = invalidLines(text);
+        if (!bad.isEmpty())
+            return "Not a header name or token (will be skipped): " + String.join(", ", bad.subList(0, Math.min(3, bad.size())))
+                    + (bad.size() > 3 ? " and " + (bad.size() - 3) + " more" : "");
+        if (parse(text).isEmpty()) return "No host input configured: add at least one line (e.g. X-Forwarded-Host).";
+        return null;
+    }
+
     /** Absolute-form request target: {@code scheme://authority/path}. */
     public static String absoluteTarget(boolean secure, String authority, String path) {
         String p = path == null || path.isEmpty() ? "/" : path;

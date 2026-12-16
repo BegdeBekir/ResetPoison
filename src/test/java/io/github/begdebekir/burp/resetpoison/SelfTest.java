@@ -39,16 +39,16 @@ public final class SelfTest {
                 Variant.absoluteTarget(false, "new.x", "http://old.x/p"));
 
         // ---- verdicts
-        T.eq("interaction = CONFIRMED", Verdict.CONFIRMED, Verdict.decide(true, true, 200, false));
-        T.eq("interaction wins over an error status", Verdict.CONFIRMED, Verdict.decide(true, true, 500, false));
-        T.eq("non-success = REJECTED", Verdict.REJECTED, Verdict.decide(false, true, 400, true));
-        T.eq("no response = REJECTED", Verdict.REJECTED, Verdict.decide(false, true, -1, false));
-        T.eq("reflection without interaction = REFLECTED-ONLY", Verdict.REFLECTED_ONLY, Verdict.decide(false, true, 200, true));
-        T.eq("nothing = NO EFFECT", Verdict.NO_EFFECT, Verdict.decide(false, true, 302, false));
-        T.eq("no Collaborator = NOT PROVEN", Verdict.NOT_PROVEN, Verdict.decide(false, false, 200, false));
-        T.eq("no Collaborator, reflected = REFLECTED-ONLY", Verdict.REFLECTED_ONLY, Verdict.decide(false, false, 200, true));
+        T.eq("interaction = CONFIRMED", Verdict.CONFIRMED, Verdict.decide(true, 200, false));
+        T.eq("interaction wins over an error status", Verdict.CONFIRMED, Verdict.decide(true, 500, false));
+        T.eq("non-success = REJECTED", Verdict.REJECTED, Verdict.decide(false, 400, true));
+        T.eq("no response = REJECTED", Verdict.REJECTED, Verdict.decide(false, -1, false));
+        T.eq("reflection without interaction = REFLECTED-ONLY", Verdict.REFLECTED_ONLY, Verdict.decide(false, 200, true));
+        T.eq("nothing = NO EFFECT", Verdict.NO_EFFECT, Verdict.decide(false, 302, false));
+        T.eq("2xx without reflection or interaction = NO EFFECT", Verdict.NO_EFFECT, Verdict.decide(false, 200, false));
+        T.eq("reflection with an error status = REJECTED", Verdict.REJECTED, Verdict.decide(false, 500, true));
         T.check("only CONFIRMED is a finding", Verdict.CONFIRMED.isFinding() && !Verdict.REFLECTED_ONLY.isFinding()
-                && !Verdict.NO_EFFECT.isFinding() && !Verdict.NOT_PROVEN.isFinding() && !Verdict.REJECTED.isFinding()
+                && !Verdict.NO_EFFECT.isFinding() && !Verdict.REJECTED.isFinding()
                 && !Verdict.UNVERIFIABLE.isFinding() && !Verdict.NOT_SENT.isFinding());
         T.check("3xx counts as success", Verdict.success(302));
         T.check("4xx is not success", !Verdict.success(429));
@@ -95,6 +95,67 @@ public final class SelfTest {
         T.eq("clamp parses", 7, ResetPoisonExtension.clamp("7", 5, 0, 600));
         T.eq("clamp default on junk", 5, ResetPoisonExtension.clamp("x", 5, 0, 600));
         T.eq("clamp upper bound", 50, ResetPoisonExtension.clamp("999", 10, 1, 50));
+
+        // ---- input validation (inline error label + skipped rows)
+        T.check("default inputs are valid", Variant.validate(Variant.DEFAULT_INPUTS) == null);
+        T.eq("invalid lines listed", List.of("bad header!", "X Forwarded"), Variant.invalidLines("X-Host\nbad header!\n# c\nX Forwarded\nabsolute-uri"));
+        T.check("validation names the invalid line", String.valueOf(Variant.validate("X-Host\nbad header!")).contains("bad header!"));
+        T.check("validation reports an empty list", String.valueOf(Variant.validate("# nothing\n")).startsWith("No host input"));
+        T.check("validation shortens long lists", String.valueOf(Variant.validate("a b\nc d\ne f\ng h\ni j")).contains("and 2 more"));
+        T.check("special tokens are never invalid", Variant.invalidLines("Host\nabsolute-uri\nabsolute-uri+host\nX-Forwarded-Host:").isEmpty());
+
+        // ---- descriptive name (BApp Store listing)
+        T.eq("extension name has a descriptive suffix", "ResetPoison \u2013 Password Reset Poisoning Tester", ResetPoisonExtension.NAME);
+        T.eq("tab keeps the short brand", "ResetPoison", ResetPoisonExtension.TAB);
+        T.check("clamp handles a missing preference", ResetPoisonExtension.clamp(null, 5, 0, 600) == 5);
+
+        // ---- bounded interaction store of the shared poller
+        Hits reg = new Hits(true);
+        reg.add("zzz", "DNS", "");
+        T.check("registered-only store ignores unknown ids", !reg.has("zzz") && reg.size() == 0);
+        T.check("expect registers an id", reg.expect("AbC"));
+        reg.add("abc", "HTTP", "");
+        T.check("registered id kept (case-insensitive)", reg.has("ABC"));
+        reg.forget(List.of("abc"));
+        T.check("forget drops the id and its interactions", !reg.has("abc") && reg.size() == 0);
+        reg.add("abc", "HTTP", "");
+        T.check("forgotten id is no longer recorded", !reg.has("abc"));
+        Hits full = new Hits(true);
+        for (int i = 0; i < Hits.MAX_IDS; i++) full.expect("id" + i);
+        T.check("store refuses ids beyond its cap", !full.expect("one-more"));
+        T.check("expect rejects empty ids", !full.expect("") && !full.expect(null));
+
+        // ---- shared poller
+        java.util.concurrent.atomic.AtomicInteger fetches = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.List<Throwable> errors = new java.util.concurrent.CopyOnWriteArrayList<>();
+        boolean[] fail = {false};
+        Poller poller = new Poller(() -> {
+            fetches.incrementAndGet();
+            if (fail[0]) throw new IllegalStateException("collaborator down");
+            return List.<String[]>of(new String[]{"id1", "HTTP", "10:00:00"}, new String[]{"other", "DNS", ""});
+        }, 10, errors::add);
+        T.eq("interval never below 2 s", Poller.MIN_INTERVAL_MS, poller.intervalMs());
+        T.eq("production interval is 3 s", 3000L, Poller.INTERVAL_MS);
+        poller.hits().expect("id1");
+        poller.tick();
+        T.eq("no poll while nobody waits", 0, fetches.get());
+        poller.acquire();
+        poller.tick();
+        T.eq("polls while a run waits", 1, fetches.get());
+        T.check("registered interaction recorded", poller.hits().has("id1") && poller.hits().summary("id1").equals("HTTP at 10:00:00"));
+        T.check("unregistered interaction ignored", !poller.hits().has("other"));
+        T.check("completed poll time recorded", poller.lastCompletedPollStart() > 0);
+        fail[0] = true;
+        poller.tick();
+        T.check("poll failure counted and reported", poller.failures() == 1 && errors.size() == 1);
+        poller.release();
+        poller.release();
+        poller.tick();
+        T.eq("release pauses polling (and never goes negative)", 2, fetches.get());
+        poller.shutdown();
+        T.check("shutdown stops the timer and clears ids", poller.isShutdown() && !poller.hits().has("id1"));
+        poller.acquire();
+        T.check("acquire after shutdown does not restart", poller.isShutdown());
 
         T.done();
     }

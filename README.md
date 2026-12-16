@@ -16,39 +16,45 @@
 
 ---
 
-ResetPoison tests one thing: does the application build the link in a **password-reset** (or invite,
+**ResetPoison – Password Reset Poisoning Tester** drives a password-reset flow and proves, with Burp
+Collaborator, that the **emailed reset link** used a host you injected. It tests one thing: does the application build the link in a **password-reset** (or invite,
 magic-link, email-verification) email from a **client-controlled host value**? It replays the reset request for a
 **test account you own** once per host input (Host, X-Forwarded-Host and the other forwarded-host headers, the
 absolute-URI request line), each carrying its **own Burp Collaborator host**. When the delivered email's link points
 at that host, opening it (or a mail scanner prefetching it) produces a Collaborator interaction, and that interaction
 proves which input the application trusted. A host that is merely reflected in the HTTP response is reported
-separately and is not treated as a vulnerability.
+separately and is not treated as a vulnerability. ResetPoison does not scan arbitrary requests for Host-header
+reflection: it only drives the reset flow you select, one input at a time, after a control replay.
 
 ## Features
 
+- **Drives the password-reset flow end-to-end**: replays your captured reset (invite, magic-link, verification) request and proves that the link in the **delivered email** pointed at your host; it never scans arbitrary requests for Host-header reflection.
 - **Proof by out-of-band interaction**: a finding is reported only when Collaborator sees the host that was injected through one specific input, i.e. the emailed link really pointed at the tester's host.
 - **One Collaborator host per input**, sent one at a time, so the finding is attributed to the exact header or request-line form that the application trusted.
 - **Control replay first**: the unchanged request must reproduce the captured success response; if it does not (single-use CSRF token, rate limit, captcha) the run stops as **UNVERIFIABLE** before any variant is sent.
 - **Clear verdicts**: CONFIRMED, REFLECTED-ONLY (host echoed in the response, no interaction), NO EFFECT, REJECTED (non-success status), NOT SENT (cap reached).
 - **Email-friendly safety**: explicit context-menu action only, an "this is my own test account" confirmation, the account identifier is never changed, delay between variants (default 5 s), a hard cap of variants per run, one request per variant (no retries that would send duplicate emails), runs queued one at a time, Stop button.
-- Configurable inputs (any header name, `Host`, `absolute-uri`, `absolute-uri+host`), Collaborator poll window, in-scope only.
+- Configurable inputs (any header name, `Host`, `absolute-uri`, `absolute-uri+host`) with inline validation (invalid lines are shown in red and reported as NOT SENT rows), Collaborator poll window, in-scope only.
+- **One shared Collaborator poller** (every 3 s, only while a run waits, stopped on unload), with a poll-failure counter in the tab.
+- **No degraded mode**: without Burp Collaborator the action is disabled and a banner says what to enable; ResetPoison never falls back to reflection-only results.
 - Results table with the captured request, control and variant evidence, one High/Firm Burp issue per confirmed input, HTML / Markdown report export, results saved in the project.
 
 ## Compared with similar extensions
 
-Generic host-header checks (Burp Scanner's host header injection checks, Param Miner's header guessing and similar extensions) send a modified Host or forwarded-host header to arbitrary requests and report **reflection** or **cache / routing effects**. None of them drives a password-reset flow and proves that the **emailed link** used the injected host. ResetPoison does only that:
+ResetPoison is not a Host-header scanner. **Active Scan++** and **Host Header Inchecktion** (like Burp Scanner's own host header checks and Param Miner's header guessing) send modified Host / forwarded-host headers to the requests they audit and report **reflection**, routing or cache effects, generically, on any request. None of them drives a password-reset flow and proves that the **emailed link** used the injected host. ResetPoison does only that, and leaves generic Host-header testing to them:
 
-- It reports a vulnerability only on an **out-of-band interaction** with a Collaborator host that was injected through **one specific input**, so a header that is merely echoed in the page is shown as REFLECTED-ONLY, not as a finding.
-- It runs a **control replay** first and stops as UNVERIFIABLE when the flow cannot be replayed (single-use tokens, rate limits).
-- It is built for a flow that **sends real emails**: explicit action only, own-account confirmation, unchanged account identifier, delay, per-run cap, no retries.
+- It replays **one reset request you choose**, for **your own test account**, and reports a vulnerability only on an **out-of-band interaction** with a Collaborator host that was injected through **one specific input**, so the finding names the exact header or request-line form the reset email trusted. A host that is merely echoed in the page is shown as REFLECTED-ONLY, never as a finding.
+- It sends the inputs **one at a time** (one email each), after a **control replay** that must reproduce the captured success response; when the flow cannot be replayed (single-use tokens, rate limits) it stops as UNVERIFIABLE before sending anything else.
+- It is built for a flow that **sends real emails**: explicit action only, own-account confirmation, unchanged account identifier, delay, per-run cap, no retries. It has no generic reflection mode and no scan check.
 
 ## How it works
 
 1. **Control**: the captured reset request is replayed unchanged; it must return the same success response.
 2. **Variants**: for each host input, one request carrying a fresh Collaborator host in that input only. Body, cookies
    and the account identifier stay exactly as captured. A delay separates the requests, and a cap limits them.
-3. **Poll**: Collaborator is polled during the run and for a configurable window after the last variant (it stops
-   early when every variant has an interaction).
+3. **Poll**: one shared poller queries Collaborator every 3 seconds while a run waits, during the run and for a
+   configurable window after the last variant (the run stops early when every variant has an interaction, and always
+   waits for one poll that started after the last variant was sent).
 4. **Verdict per input**:
 
 | Verdict | Meaning |
@@ -82,7 +88,9 @@ Generic host-header checks (Burp Scanner's host header injection checks, Param M
 4. Right-click the reset request → **ResetPoison: test this reset request**.
 5. Open each link in the test emails you receive within the poll window (raise the window if you open them by hand), or let the mail client / scanner fetch them. Red rows are CONFIRMED inputs; the Collaborator column shows the interaction type and time.
 
-Burp Collaborator (Burp Suite Professional) is needed for proof. In Burp Community ResetPoison explains this and runs only the REFLECTED-ONLY detection.
+Burp Collaborator (Burp Suite Professional) is required. Without it (Burp Community, or Collaborator disabled in Settings > Project > Collaborator) the tab shows a warning banner and the menu action is disabled; nothing is sent.
+
+ResetPoison is a manual tool on purpose, not an active scan check: every request sends a real email to the account in the captured request, so each run needs your confirmation that the account is your own, and the proof (the email being delivered and its link opened or prefetched) can take minutes.
 
 ## Settings
 
@@ -91,9 +99,10 @@ Burp Collaborator (Burp Suite Professional) is needed for proof. In Burp Communi
 - **Delay between requests (seconds)**: default 5.
 - **Collaborator poll window after the last variant (seconds)**: default 60.
 - **Maximum variants per run (emails)**: default 10.
+- Invalid input lines are shown in red under the list and, when a run starts, reported as NOT SENT rows.
 - **Only test in-scope requests**, **Report CONFIRMED inputs as Burp issues**.
 
-Collaborator and scanner issues need Burp Suite Professional; in Community only REFLECTED-ONLY detection runs.
+Burp Collaborator and Burp issues need Burp Suite Professional; without Collaborator the action is disabled and the tab says why.
 
 Settings are stored with Burp's extension preferences and survive restarts.
 
@@ -168,18 +177,18 @@ build.sh / build.ps1                         one-command build without Maven
 | [WriteProof](https://github.com/BegdeBekir/WriteProof) | Verify broken access control on writes (POST/PUT/PATCH/DELETE) by reading the resource back |
 | [SessionLifecycle](https://github.com/BegdeBekir/SessionLifecycle) | Verify sessions/tokens die on logout, password change, expiry, fixation and refresh reuse |
 | [ScopeMatrix](https://github.com/BegdeBekir/ScopeMatrix) | Test if an API enforces OAuth token scope, audience, client and expiry (token × endpoint) |
-| [ForbiddenMapper](https://github.com/BegdeBekir/ForbiddenMapper) | Map the content behind a 401/403 and find children where access control is not enforced |
-| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Map where an input resurfaces across the app: stored XSS and CSV injection sinks |
+| [ForbiddenMapper](https://github.com/BegdeBekir/ForbiddenMapper) | Map what exists behind a 401/403 and find children where access control is missing |
+| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Second-order sink mapper: where stored input resurfaces, for stored XSS and CSV injection |
 | [TemplateTrap](https://github.com/BegdeBekir/TemplateTrap) | SSTI detection and template-engine fingerprinting |
 | [SSRF-Pivot](https://github.com/BegdeBekir/SSRF-Pivot) | Map what a confirmed SSRF can reach and test whether its URL filter is consistent |
-| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Find over-exposed and mass-assignable JSON object properties (OWASP API3:2023) |
+| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Mass assignment proven by read-back; data exposure judged against the app's client code |
 | **ResetPoison** (this one) | Prove password-reset link poisoning with Burp Collaborator, one host input at a time |
 | [CacheKey-Mapper](https://github.com/BegdeBekir/CacheKey-Mapper) | Map what a web cache keys on: params, query, path case, slash, Host port, headers, TTL |
 | [RaceForge](https://github.com/BegdeBekir/RaceForge) | Find race candidates, confirm races by state read-back, test attempt-limit bypass races |
 | [GraphQL-AccessMatrix](https://github.com/BegdeBekir/GraphQL-AccessMatrix) | Role-based access-control matrix for GraphQL operations, fields and Relay objects |
 | [ChunkHunter](https://github.com/BegdeBekir/ChunkHunter) | Find and read the SPA JavaScript chunks your browser never loaded (webpack, Vite, Next.js) |
 | [TakeoverWatch](https://github.com/BegdeBekir/TakeoverWatch) | Subdomain takeover detection (CNAME + fingerprints) |
-| [UploadExposure](https://github.com/BegdeBekir/UploadExposure) | Audit stored uploads: access control, predictable names, headers, EXIF, signed URLs |
+| [UploadExposure](https://github.com/BegdeBekir/UploadExposure) | Audit the stored upload: who can read it, guessable names, serving headers, signed URLs |
 
 ## Legal disclaimer
 
